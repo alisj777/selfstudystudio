@@ -1,12 +1,12 @@
 # selfstudystudio：雅思 AI 自学系统
 
-> **🚧 开发中。** 当前代码都在 [`m1-kg-rag`](https://github.com/alisj777/selfstudystudio/tree/m1-kg-rag) 分支上，`main` 只有初始提交，暂未合并。
+> **🚧 开发中。** 代码在 [`m1-kg-rag`](https://github.com/alisj777/selfstudystudio/tree/m1-kg-rag) 分支开发；`main` 分支只放文档（README、产品设计、技术设计），代码阶段完成后再合并进来。
 > 状态：听、说、读、写四个模块的 MVP 已跑通（2026-11-23），正在进入精调阶段；评分准确度还不能替代真人考官。
 
 面向没有老师批改的雅思自学考生：在一个地方完成四科练习，客观题自动判分并给中文解析，写作和口语给出分项评分和**带依据**的改进建议，并根据每次练习的结果安排下一题。
 
 - 产品设计文档：[docs/PRODUCT.md](docs/PRODUCT.md)（用户、场景、功能范围、产品决策、指标、路线图）
-- 技术设计文档：https://claude.ai/artifact/XP7BJaHq2FuYpyEH9LQppf
+- 技术设计文档：[docs/DESIGN.md](docs/DESIGN.md)（知识图谱、三路 RAG、多 Agent、评分融合、托福扩展点）
 
 ## 目录
 
@@ -157,7 +157,7 @@ uv run ielts-tutor kg-stats
 uv run pytest              # 66 项，全部用 FakeLLM，不需要 API key 和真题
 ```
 
-- 分支：开发在 `m1-kg-rag`，阶段完成后合并到 `main`。
+- 分支：代码开发在 `m1-kg-rag`；README 和 `docs/` 下的文档更新提交到 `main`，再合并进开发分支。代码阶段完成后合并到 `main`。
 - 不要提交：`.env`、`var/`、任何 `data/*/*/private/` 下的内容和真题 PDF/音频（已在 `.gitignore`）。
 - macOS 13：`pyproject.toml` 已把 torch、pymupdf、onnxruntime、av 限制在仍提供 macOS 13 安装包的版本。
 
@@ -257,7 +257,7 @@ uv run pytest              # 66 项，全部用 FakeLLM，不需要 API key 和�
 - k-NN 先验几乎没用（QWK 约 0.07）：语义相似的作文只是话题相近。
 - LLM 考官（gpt-5.5，抽 149 篇）与这些标签的 QWK 只有 0.2–0.34，按它拟合出的融合权重几乎不给 LLM 分量（存在 `var/models/fusion_fitted.json`，仅供参考；加 `--apply-weights` 才会启用）；但对照 12 篇**真考官**评分的作文（剑17、ielts.org），LLM 9/12 篇相差在 0.5 分以内，平均差 0.62；模型 4/6 篇，平均差 0.67，两者都普遍偏低。所以默认权重定为模型 0.5、LLM 0.5（2026-11-23 决定）。
 
-改进方向：换用或自建可信的人工标注数据（这是最关键的一步）；用真考官样本校准整体偏差；在 GPU 上微调 DeBERTa（设计文档 6.1）。
+改进方向：换用或自建可信的人工标注数据（这是最关键的一步）；用真考官样本校准整体偏差；在 GPU 上微调 DeBERTa（[设计文档 6.1](docs/DESIGN.md)）。
 
 ### 口语（MVP）
 
@@ -267,4 +267,4 @@ uv run pytest              # 66 项，全部用 FakeLLM，不需要 API key 和�
 - **评分**：口语没有训练数据，所以 FC = 规则估计 0.3 + LLM 0.7，LR、GRA 全靠 LLM，P 只能由识别置信度的规则估计（LLM 只看到文字）。一律标记"待人工复核"。
 - **反馈**：同写作，必须引用下一档的口语评分描述。
 
-已知局限：Whisper 会"修正"口误和语法错误、丢掉部分填充词（设计文档 6.2 提到的问题，已用带填充词的提示缓解，但没解决），所以 GRA 和 FC 可能偏高；发音分只看识别置信度，基本没有区分度，需要 GOP/MFA 等发音模型和带分数的口语数据。
+已知局限：Whisper 会"修正"口误和语法错误、丢掉部分填充词（[设计文档 6.2](docs/DESIGN.md) 提到的问题，已用带填充词的提示缓解，但没解决），所以 GRA 和 FC 可能偏高；发音分只看识别置信度，基本没有区分度，需要 GOP/MFA 等发音模型和带分数的口语数据。
