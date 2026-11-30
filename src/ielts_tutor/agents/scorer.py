@@ -2,15 +2,17 @@
 
   band_c = w_model * model_c + w_kNN * kNN_c + w_LLM * LLM_c
 
-Default weights (Task 2): model 0.5, LLM 0.5, k-NN 0. Weights fitted on the btnotpt labels
-gave the LLM almost no weight, but those labels look machine-made, while against real
-examiners' bands the LLM did no worse than the model (README, M2). Fitted weights are only
+Default weights (Task 1 and Task 2): model 0.5, LLM 0.5, k-NN 0. On the mazlumi held-out
+essays (2026-11-30) the 50/50 mix beat either source alone (Task 2 QWK 0.74 vs 0.65), and it
+also cancels most of the LLM's tendency to score about 0.4 band low. Fitted weights are only
 used if written to var/models/fusion.json (eval-scorer --llm N --apply-weights).
 
-If the LLM and the model disagree by more than REVIEW_GAP on any criterion, the scorer asks
-the analyzer for a closer look once (session.next = "analyze"); if they still disagree the
-score card is marked for human review. Task 1 has no trained model yet, so it leans on the
-LLM judge and is always flagged as low-confidence.
+The light-2 model predicts the overall band only (the same value for every criterion); the
+LLM supplies the per-criterion profile. So with that model, disagreement is checked on the
+overall band, and with the old per-criterion model (light-1) per criterion. If the LLM and the
+model disagree by more than REVIEW_GAP, the scorer asks the analyzer for a closer look once
+(session.next = "analyze"); if they still disagree the score card is marked for human review.
+Task 1 is always flagged: both sources are weak there (held-out QWK about 0.4).
 """
 
 from __future__ import annotations
@@ -23,7 +25,11 @@ from .state import CriterionScore, ScoreCard, Session, criteria_for, skill_of
 from .toolkit import Toolkit, agent
 
 REVIEW_GAP = 1.0
-DEFAULT_WEIGHTS = (0.5, 0.0, 0.5)  # model, k-NN, LLM (chosen 2026-11-23, see module docstring)
+DEFAULT_WEIGHTS = (0.5, 0.0, 0.5)  # model, k-NN, LLM (chosen 2026-11-23, confirmed 2026-11-30)
+
+
+def _overall_model(tk: Toolkit) -> bool:
+    return getattr(tk.scorer, "target", "criteria") == "overall"
 
 
 def _criteria(task: str) -> list[str]:
@@ -36,7 +42,7 @@ def fusion_weights(tk: Toolkit, criterion: str, task: str, has_llm: bool) -> tup
         fitted = json.loads(path.read_text()).get(task, {}).get(criterion)
         if fitted and (has_llm or fitted[2] == 0):
             return tuple(fitted)  # type: ignore[return-value]
-    if task == "task1":  # no trained Task 1 model yet
+    if task == "task1" and not _overall_model(tk):  # the light-1 model was trained on Task 2 only
         return (0.0, 0.0, 1.0) if has_llm else (1.0, 0.0, 0.0)
     if not has_llm:
         return (1.0, 0.0, 0.0)
@@ -118,7 +124,7 @@ def score(session: Session, tk: Toolkit) -> str:
             src = "TR" if c == "TA" else c
             model[c], knn[c], interval[c] = pred.model[src], pred.knn[src], pred.interval[src]
         neighbours = pred.neighbours
-    base = {c: round_half((model[c] + knn[c]) / 2) if c in model else 6.0 for c in crits}
+    base = {c: round_half(model[c]) if c in model else 6.0 for c in crits}
 
     as4 = {("TR" if k == "TA" else k): v for k, v in base.items()}
     evidence = []
@@ -139,7 +145,7 @@ def score(session: Session, tk: Toolkit) -> str:
         parts = [(w, v) for w, v in parts if v is not None and w > 0]
         band = round_half(sum(w * v for w, v in parts) / sum(w for w, _ in parts)) if parts else 6.0
         j = llm_scores.get(c)
-        if j and c in model and abs(j.band - (model[c] + knn[c]) / 2) > REVIEW_GAP:
+        if j and c in model and not _overall_model(tk) and abs(j.band - model[c]) > REVIEW_GAP:
             gaps.append(c)
         if j:
             ids = j.evidence_ids
@@ -150,9 +156,15 @@ def score(session: Session, tk: Toolkit) -> str:
                                 llm=j.band if j else None, interval=interval.get(c),
                                 rationale=j.rationale if j else "", evidence_ids=ids)
 
+    if _overall_model(tk) and model and len(llm_scores) == len(crits):
+        as_four = lambda d: {("TR" if k == "TA" else k): v for k, v in d.items()}  # noqa: E731
+        llm_overall = overall_band(as_four({c: s.band for c, s in llm_scores.items()}))
+        if abs(llm_overall - overall_band(as_four(base))) > REVIEW_GAP:
+            gaps = ["overall"]
+
     if gaps and tk.llm and session.retries.get("analyze", 0) < 1:
         session.retries["analyze"] = session.retries.get("analyze", 0) + 1
-        session.request["_focus"] = gaps
+        session.request["_focus"] = crits if gaps == ["overall"] else gaps
         session.next = "analyze"
         return f"model and LLM disagree on {gaps}: asking the analyzer to re-check"
 
@@ -164,7 +176,7 @@ def score(session: Session, tk: Toolkit) -> str:
         weights={c: list(fusion_weights(tk, c, q.task, c in llm_scores)) for c in crits},
         needs_review=review,
         review_reason=(f"model and LLM still disagree on {', '.join(gaps)}" if gaps else
-                       "Task 1 has no trained score model yet" if q.task == "task1" else ""),
+                       "Task 1 scores are less reliable (held-out QWK about 0.4)" if q.task == "task1" else ""),
     )
     return f"overall {session.score.overall} " + " ".join(f"{c}={s.band}" for c, s in out.items()) \
         + (" (needs review)" if review else "")

@@ -170,6 +170,26 @@ def import_btnotpt(
     typer.echo(f"band distribution: {band_distribution(samples)}")
 
 
+@app.command("import-mazlumi")
+def import_mazlumi() -> None:
+    """Import the mazlumi scored essays (Task 1 + Task 2, overall band only).
+
+    Expects train.csv / validation.csv from Hugging Face nlpatunt/D_Ielts_Writing_Dataset in
+    var/downloads/mazlumi/. Validation becomes data/ielts/holdout/mazlumi_holdout.jsonl.
+    """
+    from .datasets import band_distribution, load_mazlumi
+    from .rag.build import load_samples
+
+    s = get_settings()
+    official = [x.response_text for x in load_samples(s.exam_dir / "scoring" / "private") if x.rater == "official"]
+    train, hold, report = load_mazlumi(s.index_dir.parent / "downloads" / "mazlumi", official)
+    n1 = write_jsonl(s.exam_dir / "scoring" / "mazlumi.jsonl", train)
+    n2 = write_jsonl(s.exam_dir / "holdout" / "mazlumi_holdout.jsonl", hold)
+    typer.echo(f"{report}")
+    typer.echo(f"training samples: {n1}, held out: {n2}")
+    typer.echo(f"band distribution: {band_distribution(train + hold)}")
+
+
 @app.command("import-ielts-org")
 def import_ielts_org() -> None:
     """Download the free official samples from ielts.org and store them locally (git-ignored)."""
@@ -349,12 +369,17 @@ def import_scored(
 # ---------------------------------------------------------------- M2: writing loop
 
 
-def _scorer_samples():
-    from .rag.build import load_samples
+def _scorer_samples(data: str = "mazlumi"):
+    """Training essays: mazlumi (Task 1 + 2, overall band) or btnotpt (Task 2, four criteria)."""
+    from .rag.build import load_jsonl
+    from .rag.schema import ScoredSample
     from .writing.scorer import CRITERIA
 
     s = get_settings()
-    return [x for x in load_samples(s.exam_dir / "scoring") if x.task == "task2" and all(c in x.scores for c in CRITERIA)]
+    samples = load_jsonl(s.exam_dir / "scoring" / f"{data}.jsonl", ScoredSample)
+    if data == "btnotpt":
+        return [x for x in samples if x.task == "task2" and all(c in x.scores for c in CRITERIA)]
+    return [x for x in samples if "overall" in x.scores]
 
 
 def _scorer_tools():
@@ -366,22 +391,30 @@ def _scorer_tools():
 
 
 @app.command("train-scorer")
-def train_scorer(regressor: str = typer.Option("gbr", help="gbr (gradient boosting) | ridge")) -> None:
-    """Train the light writing score model on the scored Task 2 essays (holdout excluded)."""
+def train_scorer(
+    data: str = typer.Option("mazlumi", help="mazlumi (Task 1 + 2, overall band) | btnotpt (Task 2, four criteria)"),
+    regressor: str = typer.Option("gbr", help="gbr (gradient boosting) | ridge"),
+) -> None:
+    """Train the light writing score model (the holdout file is never used for training)."""
     from .writing.scorer import WritingScorer
 
     s = get_settings()
-    samples = _scorer_samples()
+    samples = _scorer_samples(data)
     cache, vocab = _scorer_tools()
-    scorer = WritingScorer(regressor=regressor)
+    if data == "btnotpt":
+        scorer = WritingScorer(regressor=regressor)
+    else:  # hand-made features beat the embedding on ~1,000 essays (10-fold QWK 0.46 vs 0.39)
+        scorer = WritingScorer(regressor=regressor, target="overall", feature_set="hand", version="light-2")
     cv = scorer.fit(samples, cache, vocab)
     cache.flush()
     path = s.index_dir.parent / "models" / "writing_scorer.pkl"
     scorer.save(path)
-    typer.echo(f"trained on {len(samples)} essays -> {path}")
+    typer.echo(f"trained on {len(samples)} essays ({data}, target {scorer.target}) -> {path}")
     for c, m in cv.items():
         typer.echo(f"  {c}: 5-fold QWK model {m['model']['qwk']}, kNN {m['knn']['qwk']}, fused {m['fused']['qwk']} "
                    f"(within 0.5: {m['fused']['within_0.5']}, weight on model {m['w_model']})")
+        if scorer.target == "overall":
+            break
 
 
 @app.command("eval-scorer")
@@ -398,7 +431,6 @@ def eval_scorer(
     s = get_settings()
     models = s.index_dir.parent / "models"
     scorer = WritingScorer.load(models / "writing_scorer.pkl")
-    holdout = load_jsonl(s.exam_dir / "holdout" / "btnotpt_holdout.jsonl", ScoredSample)
     cache, vocab = _scorer_tools()
     rag = client = None
     if llm:
@@ -406,6 +438,26 @@ def eval_scorer(
 
         rag = load_multirag(s.index_dir, get_embedder(s), KnowledgeGraph.from_json(_kg_path()), _glossary())
         client = get_llm(s)
+    if getattr(scorer, "target", "criteria") == "overall":
+        from .writing.evaluate import evaluate_overall
+
+        holdout = load_jsonl(s.exam_dir / "holdout" / "mazlumi_holdout.jsonl", ScoredSample)
+        rep = evaluate_overall(scorer, holdout, cache, vocab, rag=rag, llm=client, n_llm=llm,
+                               judge_cache=s.index_dir.parent / "eval" / f"llm_judge_mazlumi_{s.llm_model}.jsonl",
+                               progress=lambda d, n: typer.echo(f"  judged {d}/{n}") if d % 10 == 0 or d == n else None)
+        for k, v in rep.items():
+            if k == "mix by model weight":
+                typer.echo("  overall band by model weight (rest LLM):")
+                for w, m in v.items():
+                    typer.echo(f"    {w:.1f}: QWK {m['qwk']:.3f}  within 0.5 {m['within_0.5']:.3f}  MAE {m['mae']:.3f}")
+            else:
+                typer.echo(f"  {k}: {v}")
+        holdout = []
+    else:
+        holdout = load_jsonl(s.exam_dir / "holdout" / "btnotpt_holdout.jsonl", ScoredSample)
+    if not holdout:
+        _official_report(s, scorer, cache, vocab, rag, client, llm)
+        return
     rep = evaluate(scorer, holdout, cache, vocab, rag=rag, llm=client, n_llm=llm,
                    judge_cache=s.index_dir.parent / "eval" / f"llm_judge_{s.llm_model}.jsonl",
                    progress=lambda d, n: typer.echo(f"  judged {d}/{n}") if d % 10 == 0 or d == n else None)
@@ -427,6 +479,10 @@ def eval_scorer(
         if apply_weights:
             (models / "fusion.json").write_text(fitted.read_text())
             typer.echo(f"applied -> {models / 'fusion.json'}")
+    _official_report(s, scorer, cache, vocab, rag, client, llm)
+
+
+def _official_report(s, scorer, cache, vocab, rag, client, llm: int) -> None:
     if llm:
         from .rag.build import load_samples
         from .writing.evaluate import official_check
@@ -437,8 +493,9 @@ def eval_scorer(
                               s.index_dir.parent / "eval" / f"llm_judge_{s.llm_model}.jsonl")
         typer.echo(f"\nreal examiners' bands ({len(rows)} official sample essays):")
         for r in rows:
-            typer.echo(f"  {r['id']:28} {r['task']}  examiner {r['examiner']}  model {r['model'] or '-'}  LLM {r['llm']}")
-        for src in ("model", "llm"):
+            typer.echo(f"  {r['id']:28} {r['task']}  examiner {r['examiner']}  model {r['model'] or '-'}  "
+                       f"LLM {r['llm']}  50/50 {r['mix'] or '-'}")
+        for src in ("model", "llm", "mix"):
             d = [abs(r[src] - r["examiner"]) for r in rows if r[src] is not None]
             if d:
                 typer.echo(f"  {src}: mean |diff| {sum(d) / len(d):.2f}, within 0.5: {sum(x <= 0.5 for x in d)}/{len(d)}")

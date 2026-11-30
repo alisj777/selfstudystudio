@@ -110,3 +110,59 @@ def band_distribution(samples: list[ScoredSample]) -> dict[float, int]:
     for s in samples:
         counts[s.scores["overall"]] += 1
     return dict(sorted(counts.items()))
+
+
+def load_mazlumi(directory: Path, exclude_texts: list[str] = ()) -> tuple[list[ScoredSample], list[ScoredSample], dict]:
+    """Kaggle `mazlumi/ielts-writing-scored-essays-dataset` (Hugging Face mirror
+    `nlpatunt/D_Ielts_Writing_Dataset`): Task 1 and Task 2 essays with an overall band only.
+
+    The mirror's train split is for fitting and its validation split is held out (its test
+    split has no labels). Duplicates and essays that also appear in `exclude_texts` (the
+    official examiner samples, so they stay a clean check) are dropped.
+    """
+    import csv
+
+    def norm(s: str) -> str:
+        return " ".join(re.findall(r"[a-z]+", s.lower()))[:300]
+
+    excluded = {norm(x) for x in exclude_texts if x}
+    seen: set[str] = set()
+    out: dict[str, list[ScoredSample]] = {"train": [], "validation": []}
+    dropped = {"duplicate": 0, "official": 0, "bad": 0}
+    for split in out:
+        path = directory / f"{split}.csv"
+        if not path.exists():
+            continue
+        with path.open(encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                essay = fix_mojibake((r.get("Essay") or "").strip())
+                try:
+                    band = float(r["Overall_Score"])
+                except (KeyError, ValueError):
+                    dropped["bad"] += 1
+                    continue
+                task = {"1": "task1", "2": "task2"}.get((r.get("Task_Type") or "").strip())
+                key = norm(essay)
+                if not task or len(essay.split()) < 50 or not 0 <= band <= 9:
+                    dropped["bad"] += 1
+                    continue
+                if key in excluded:
+                    dropped["official"] += 1
+                    continue
+                if key in seen:
+                    dropped["duplicate"] += 1
+                    continue
+                seen.add(key)
+                comments = (r.get("Examiner_Comments") or "").strip()
+                out[split].append(ScoredSample(
+                    sample_id=f"mazlumi-{split[:3]}-{r.get('ID', len(seen))}",
+                    skill="writing", task=task,
+                    prompt_text=fix_mojibake((r.get("Question") or "").strip()) or None,
+                    response_text=essay, scores={"overall": band}, rater="dataset",
+                    comments=None if comments in ("", "None") else fix_mojibake(comments),
+                    source="kaggle:mazlumi/ielts-writing-scored-essays-dataset",
+                ))
+    report = {"train": len(out["train"]), "held_out": len(out["validation"]), "dropped": dropped,
+              "tasks": dict(sorted(defaultdict(int, {t: sum(s.task == t for s in out["train"] + out["validation"])
+                                                       for t in ("task1", "task2")}).items()))}
+    return out["train"], out["validation"], report

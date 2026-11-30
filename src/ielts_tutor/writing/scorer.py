@@ -7,6 +7,13 @@
 The final score per criterion is a weighted sum of the sources; weights are fitted on
 out-of-fold predictions (stacking), so they reflect how well each source predicts the
 held-out human score. Confidence intervals come from the out-of-fold residuals.
+
+Two training targets:
+  criteria  one regressor per criterion (needs TR/CC/LR/GRA labels; light-1, btnotpt)
+  overall   one overall band, copied to every criterion (light-2, mazlumi: Task 1 and Task 2).
+            The LLM judge then supplies the per-criterion profile. Since 2026-11-30 this is the
+            default: the btnotpt criterion labels turned out to be anti-correlated with
+            examiner-like scores.
 """
 
 from __future__ import annotations
@@ -25,6 +32,8 @@ from .features import EssayFeatures, extract
 
 CRITERIA = ("TR", "CC", "LR", "GRA")
 MODEL_VERSION = "light-1"
+GBR_SMALL = dict(max_iter=200, learning_rate=0.05, max_leaf_nodes=7, min_samples_leaf=30, l2_regularization=1.0)
+GBR_LARGE = dict(max_iter=300, learning_rate=0.05, max_leaf_nodes=15, l2_regularization=1.0)
 
 
 # ---------------------------------------------------------------- band helpers
@@ -129,6 +138,8 @@ class WritingScorer:
     k: int = 15
     alpha: float = 1.0  # small ridge penalty is enough: features are standardised
     regressor: str = "gbr"  # gbr (gradient boosting) | ridge
+    target: str = "criteria"  # criteria | overall (see module docstring)
+    feature_set: str = "all"  # all = hand-made + similarity + embedding | hand = without the embedding
     # fitted state
     mu: np.ndarray | None = None
     sd: np.ndarray | None = None
@@ -143,10 +154,12 @@ class WritingScorer:
     version: str = MODEL_VERSION
 
     # -- design matrix
-    @staticmethod
-    def _rows(samples: list[ScoredSample], emb: np.ndarray, prompt_emb: np.ndarray, vocab) -> np.ndarray:
+    def _rows(self, samples: list[ScoredSample], emb: np.ndarray, prompt_emb: np.ndarray, vocab) -> np.ndarray:
         feats = np.asarray([extract(s.response_text, s.prompt_text, s.task, vocab).vector() for s in samples])
         sim = (emb * prompt_emb).sum(1, keepdims=True)
+        if self.feature_set == "hand":
+            task1 = np.asarray([[s.task == "task1"] for s in samples], dtype=float)
+            return np.hstack([feats, sim, task1])
         return np.hstack([feats, sim, emb])
 
     def _standardise(self, x: np.ndarray, fit: bool = False) -> np.ndarray:
@@ -158,9 +171,12 @@ class WritingScorer:
         if self.regressor == "gbr":
             from sklearn.ensemble import HistGradientBoostingRegressor
 
-            self.gbr = {c: HistGradientBoostingRegressor(max_iter=300, learning_rate=0.05, max_leaf_nodes=15,
-                                                         l2_regularization=1.0).fit(x, y[:, i])
-                        for i, c in enumerate(CRITERIA)}
+            params = GBR_SMALL if self.target == "overall" else GBR_LARGE
+            if self.target == "overall":  # one model; every criterion column holds the same band
+                m = HistGradientBoostingRegressor(**params).fit(x, y[:, 0])
+                self.gbr = {c: m for c in CRITERIA}
+            else:
+                self.gbr = {c: HistGradientBoostingRegressor(**params).fit(x, y[:, i]) for i, c in enumerate(CRITERIA)}
         else:
             xb = np.hstack([x, np.ones((len(x), 1))])
             reg = self.alpha * np.eye(xb.shape[1])
@@ -187,12 +203,16 @@ class WritingScorer:
 
     # -- training
     def fit(self, samples: list[ScoredSample], cache: EmbeddingCache, vocab, folds: int = 5, seed: int = 0) -> dict:
-        samples = [s for s in samples if all(c in s.scores for c in CRITERIA)]
+        if self.target == "overall":
+            samples = [s for s in samples if "overall" in s.scores]
+            y = np.asarray([[s.scores["overall"]] * len(CRITERIA) for s in samples])
+        else:
+            samples = [s for s in samples if all(c in s.scores for c in CRITERIA)]
+            y = np.asarray([[s.scores[c] for c in CRITERIA] for s in samples])
         self.embedder_name = cache.embedder.name
         emb = cache.embed([s.response_text for s in samples])
         pemb = cache.embed([s.prompt_text or "" for s in samples])
         x = self._rows(samples, emb, pemb, vocab)
-        y = np.asarray([[s.scores[c] for c in CRITERIA] for s in samples])
 
         # out-of-fold predictions for both sources -> stacking weights and residuals
         rng = np.random.default_rng(seed)
@@ -200,7 +220,8 @@ class WritingScorer:
         oof_model, oof_knn = np.zeros_like(y), np.zeros_like(y)
         for f in range(folds):
             tr, te = fold != f, fold == f
-            sub = WritingScorer(k=self.k, alpha=self.alpha, regressor=self.regressor)
+            sub = WritingScorer(k=self.k, alpha=self.alpha, regressor=self.regressor, target=self.target,
+                                feature_set=self.feature_set)
             xs = sub._standardise(x[tr], fit=True)
             sub._fit_regression(xs, y[tr])
             oof_model[te] = sub._regress(sub._standardise(x[te]))
