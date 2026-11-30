@@ -52,9 +52,14 @@ def _real(session: Session, tk: Toolkit) -> Question | None:
     session.add_evidence([h])
     t.question_type = h.meta.get("question_type") or t.question_type
     min_words, minutes = _length(t.task)
+    prompt = h.text
+    if speaking:  # corpora imported before the importer cleaned speaking prompts
+        from ..importers.cambridge import clean_speaking_prompt
+
+        prompt = clean_speaking_prompt(prompt, int(t.task[-1])) or prompt
     return Question(question_id=f"q-{h.id}", task=t.task, question_type=t.question_type,
                     topic_ids=h.meta.get("topic_ids") or ([t.topic_id] if t.topic_id else []),
-                    prompt=h.text, min_words=min_words, minutes=minutes, source=h.id, evidence_ids=[h.id])
+                    prompt=prompt, min_words=min_words, minutes=minutes, source=h.id, evidence_ids=[h.id])
 
 
 def _length(task: str) -> tuple[int, int]:

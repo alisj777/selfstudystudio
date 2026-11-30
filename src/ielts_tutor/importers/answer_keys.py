@@ -57,7 +57,7 @@ class Segment:
         return " ".join(self.words)
 
 
-def page_segments(words: list[tuple], col_gap: float = 40.0) -> list[Segment]:
+def page_segments(words: list[tuple], col_gap: float = 40.0, strict_columns: bool = False) -> list[Segment]:
     """Group PyMuPDF words (x0, y0, x1, y1, text, ...) into rows, then cut rows at wide gaps."""
     ws = sorted((w for w in words if w[4].strip()), key=lambda w: ((w[1] + w[3]) / 2, w[0]))
     rows: list[list[tuple]] = []
@@ -67,9 +67,11 @@ def page_segments(words: list[tuple], col_gap: float = 40.0) -> list[Segment]:
         for r in reversed(rows[-3:]):
             ryc = sum((x[1] + x[3]) / 2 for x in r) / len(r)
             near = any(min(abs(w[0] - x[2]), abs(x[0] - w[2])) < col_gap for x in r)
-            # a word next to the row may sit a little lower ("39 goals"); a word in another column
-            # must line up closely, so a heading there ("Reading Passage 3") is not joined to a key row
-            if abs(yc - ryc) < (max(2.5, 0.45 * h) if near else max(2.5, 0.3 * h)):
+            # strict_columns (scanned books): a word next to the row may sit a little lower ("39 goals");
+            # a word in another column must line up closely, so a heading there ("Reading Passage 3")
+            # is not joined to a key row. Books with a text layer keep the original, looser rule.
+            tol = max(2.5, 0.45 * h) if near or not strict_columns else max(2.5, 0.3 * h)
+            if abs(yc - ryc) < tol:
                 r.append(w)
                 placed = True
                 break
@@ -168,7 +170,7 @@ def _test_label(token: str) -> str:
     return {"I": "1", "II": "2", "III": "3", "IV": "4", "L": "1"}.get(t, t)
 
 
-def parse_key_pages(pages: list[tuple[int, list[tuple]]], base: int = 1) -> list[_Raw]:
+def parse_key_pages(pages: list[tuple[int, list[tuple]]], base: int = 1, strict_columns: bool = False) -> list[_Raw]:
     """`pages` = [(page_no, pymupdf words)]. Returns answers in reading order with their context."""
     raws: list[_Raw] = []
     test, skill, module = "", "", "academic"
@@ -178,11 +180,11 @@ def parse_key_pages(pages: list[tuple[int, list[tuple]]], base: int = 1) -> list
     auto = 0  # Academic tests counted by their LISTENING heading when "TEST n" is unreadable
     explicit = False
     # A "Test 4" printed on most pages is the book's running header, not a key heading.
-    per_page = [{_test_label(m.group(1)) for s in page_segments(w) if (m := RE_TEST.match(s.text.strip()))}
+    per_page = [{_test_label(m.group(1)) for s in page_segments(w, strict_columns=strict_columns) if (m := RE_TEST.match(s.text.strip()))}
                 for _, w in pages]
     running = {t for t in set().union(*per_page) if sum(t in x for x in per_page) > 2} if per_page else set()
     for pno, words in pages:
-        segs = page_segments(words)
+        segs = page_segments(words, strict_columns=strict_columns)
         # Headings above the first numbered row span all columns: read them first.
         numbered = [s.y0 for s in segs if _qnum(s.words[0]) and len(s.words) > 1]
         top = min(numbered) if numbered else 1e9
@@ -370,31 +372,84 @@ def _vote(readings: list[list[AnswerKey]]) -> list[AnswerKey]:
     return out
 
 
-def extract_keys(pdf: Path, pages: list[int], book: int, base: int = 1, ocr: bool | None = None) -> list[AnswerKey]:
+_SHORT_OK = {"a", "an", "of", "to", "in", "on", "at", "by", "am", "pm", "or", "no", "kg", "km", "cm", "mm", "st", "th", "nd", "rd"}
+_LABELS = {"TRUE", "FALSE", "NOT GIVEN", "YES", "NO"}
+
+
+def plausible(answers: list[str], vocab) -> bool:
+    """An OCR'd answer that looks like a real answer: a letter, a TRUE/FALSE-type label, or text
+    whose words are known English words (or capitalised names). Rejects debris like "ov",
+    "iB" or "Heck 4 ft ther"."""
+    for a in answers:
+        a = a.strip()
+        if re.fullmatch(r"[A-L]|[ivx]{1,4}", a) or a.upper() in _LABELS:
+            continue
+        if not re.match(r"[A-Za-z0-9(£$]", a):
+            return False
+        for w in re.findall(r"[A-Za-z]+", re.sub(r"\(.*?\)", " ", a)):
+            if len(w) <= 2:
+                if w.lower() not in _SHORT_OK:
+                    return False
+            elif not (vocab.known(w) or (w[0].isupper() and w[1:].islower())):
+                return False
+    return True
+
+
+def _ocr_words_cached(doc, pdf: Path, page: int, dpi: int, psm: int, cache_dir: Path | None) -> list[tuple]:
+    if cache_dir is None:
+        return ocr_words(doc[page - 1], dpi, psm)
+    import json
+
+    path = cache_dir / f"{pdf.stem}-p{page}-{dpi}-{psm}.json"
+    if path.exists():
+        return [tuple(w) for w in json.loads(path.read_text(encoding="utf-8"))]
+    words = ocr_words(doc[page - 1], dpi, psm)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
+    return words
+
+
+def extract_keys(pdf: Path, pages: list[int], book: int, base: int = 1, ocr: bool | None = None,
+                 cache_dir: Path | None = None, vocab=None) -> list[AnswerKey]:
     """Read the answer-key pages (1-based numbers, as in `ParsedBook.key_text`) of one book.
 
-    Pages whose text layer is unreadable are OCRed with tesseract (`ocr=None` decides per
-    page; True forces OCR, False never OCRs). When OCR runs, the better of the two readings
-    is kept for each test and skill.
+    Scanned books (no text layer): four OCR passes with strict column handling, voted per
+    question. Books with a text layer: the text layer, OCRed once (300 dpi, psm 6) where it is
+    unreadable or incomplete, and the better reading kept per test and skill; questions still
+    missing are then filled from the voted passes when the answer looks plausible. (Running the
+    voted passes over these books as the primary reading made 82 known keys worse.)
     """
     import pymupdf
 
+    from .ocr import tesseract_available
+
     doc = pymupdf.open(pdf)
     text_words = [(p, doc[p - 1].get_text("words")) for p in pages]
+    can_ocr = ocr is not False and not tesseract_available("eng")
+
+    def voted() -> list[AnswerKey]:
+        return _vote([assemble(book, parse_key_pages(
+            [(p, _ocr_words_cached(doc, pdf, p, dpi, psm, cache_dir)) for p in pages], base, strict_columns=True))
+            for dpi, psm in OCR_PASSES])
+
+    if sum(len(w) for _, w in text_words) < 20 * len(pages):  # scanned
+        if not can_ocr:
+            log.warning("%s: scanned answer keys and tesseract is unavailable", pdf.name)
+            return []
+        return voted()
+
     keys = assemble(book, parse_key_pages(text_words, base))
     cov = coverage(keys)
     need = ocr if ocr is not None else (
         not cov or any(not _readable(w) for _, w in text_words) or min(cov.values()) < 40
     )
-    if not need or ocr is False:
+    if not need:
         return keys
-    from .ocr import tesseract_available
-
-    if tesseract_available("eng"):
+    if not can_ocr:
         log.warning("%s: answer keys incomplete and tesseract is unavailable; keeping the text layer only", pdf.name)
         return keys
-    ocr_keys = _vote([assemble(book, parse_key_pages([(p, ocr_words(doc[p - 1], dpi, psm)) for p in pages], base))
-                      for dpi, psm in OCR_PASSES])
+    ocr_keys = assemble(book, parse_key_pages(
+        [(p, _ocr_words_cached(doc, pdf, p, 300, 6, cache_dir)) for p in pages], base))
     # Per test and skill, start from the reading that found more questions and fill its gaps
     # from the other one.
     merged: dict[tuple[str, str], dict[int, AnswerKey]] = defaultdict(dict)
@@ -405,6 +460,16 @@ def extract_keys(pdf: Path, pages: list[int], book: int, base: int = 1, ocr: boo
             for k in source:
                 if (k.test, k.skill) == ts:
                     merged[ts].setdefault(k.question, k)
+    if all(len(v) >= 40 for v in merged.values()):
+        return [merged[ts][q] for ts in sorted(merged) for q in sorted(merged[ts])]
+    if vocab is None:
+        from .textquality import Vocab
+
+        vocab = Vocab.load()
+    for k in voted():  # fill remaining gaps only, and only with answers that look real
+        ts = (k.test, k.skill)
+        if ts in merged and k.question not in merged[ts] and plausible(k.answers, vocab):
+            merged[ts][k.question] = k
     return [merged[ts][q] for ts in sorted(merged) for q in sorted(merged[ts])]
 
 

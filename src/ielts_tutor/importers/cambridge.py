@@ -494,6 +494,32 @@ def strip_boilerplate(text: str) -> str:
     return " ".join(text.split())
 
 
+_SPEAKING_NOISE = re.compile(
+    r"The examiner asks (?:the candidate|you) about .*?(?:familiar )?topics\.?"
+    # the Part 2 instructions, whole or (two-column OCR) in fragments between the card's lines
+    r"|You will have to talk(?: about the topic for one to two minutes\.?)?"
+    r"|about the topic for one to two minutes\.?"
+    r"|You have one minute to think about what you\s?(?:'|’| a)?\s?re going to say\.?"
+    r"|You (?:\S{1,6} \S{1,6} )?some notes(?: to help you if you wish\.?)?"  # "You C3门 m3k6 some notes" (OCR)
+    r"|You can make some notes|to help you if you wish\.?"
+    r"|Example questions:\s*|\bEXAMPLE\b", re.I)
+_SPEAKING_NEXT_PART = {1: re.compile(r"\bPART\s*[23]\b|Describe (?:a|an|the|some|one)\b|Discussion topics", re.I),
+                       2: re.compile(r"\bPART\s*3\b|Discussion topics", re.I)}
+
+
+def clean_speaking_prompt(text: str, part: int) -> str:
+    """The question itself: examiner instructions removed, and text that belongs to the next
+    part (a stray Part 2 card or Part 3 topics after the Part 1 questions) cut off."""
+    text = " ".join(text.split())
+    if part in _SPEAKING_NEXT_PART and (m := _SPEAKING_NEXT_PART[part].search(text, 20)):
+        text = text[: m.start()]
+    text = _SPEAKING_NOISE.sub(" ", text)
+    text = re.sub(r"\s+e\s+(?=(?:How|What|Why|Where|When|Who|Which|Do|Does|Did|Is|Are|Have|Has|Would|Could|Can|Will)\b)",
+                  " • ", " ".join(text.split()))  # "•" read as "e"
+    text = re.sub(r"\s*•\s*", "\n• ", text).strip()
+    return text if part != 3 else re.sub(r"\s+(?=[A-Z][^?]{10,}\?)", "\n", text)
+
+
 _CUE_CARD = re.compile(r"Describe .*?(?:and )?(?:explain|say) .*?[.?](?=\s|$)", re.S)
 
 
@@ -546,7 +572,7 @@ def convert(parsed: ParsedBook, vocab: Vocab, audio: dict, path: Path) -> BookRe
             cid, skill, stype, qtype = f"w{it.n}", "writing", "real_exam", writing_type(it.n, text, it.module)
         elif it.kind == "speaking":
             cid, skill, stype, qtype = f"s{it.n}", "speaking", "real_exam", f"qt.speaking.part{it.n}"
-            text = strip_boilerplate(" ".join(text.split()[:350]))
+            text = clean_speaking_prompt(strip_boilerplate(" ".join(text.split()[:350])), it.n)
         elif it.kind == "reading":
             cid, skill, stype, qtype = f"r{it.n}", "reading", "passage", None
         else:
@@ -647,6 +673,7 @@ def import_books(
         res.tests = practice_tests(parsed, pages, path, audio)
         key_pages = sorted({p for p, _ in parsed.key_text})
         if keys and key_pages:
-            res.keys = extract_keys(path, key_pages, n, parsed.base)
+            res.keys = extract_keys(path, key_pages, n, parsed.base,
+                                    cache_dir=(cache_dir / "keyocr") if cache_dir else None, vocab=vocab)
         results.append(res)
     return results
