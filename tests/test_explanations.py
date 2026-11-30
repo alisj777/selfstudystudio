@@ -59,3 +59,46 @@ def test_explanation_books_from_file_names():
     assert explanation_books("17.pdf") == [17]
     assert explanation_books("剑19解析（A类）.pdf①.pdf") == [19]
     assert explanation_books("剑桥雅思真题精讲20学术类.pdf") == [20]
+
+
+def _section(text: str, part: int = 1):
+    from ielts_tutor.importers.explanations import ExplanationSection
+
+    return ExplanationSection(section_id="cam5-t1-listening-p1", book=5, test="1", skill="listening", part=part,
+                              pages=[1], text=text, source="x")
+
+
+def test_script_sentence_numbers_and_other_questions_are_not_matched():
+    sec = _section("2. It's a less common spelling of the name. 这个名字的拼写不太常见。\n\n"
+                   "1~10题都是笔记填空。第4题注意答案后面有迷惑信息 a month。\n\n"
+                   "3，题干词 address 原文重现。本题定位简单。")
+    assert find_explanation([sec], 5, "1", "listening", 2, ["27.01.1973"]) is None  # script sentence 2
+    assert find_explanation([sec], 5, "1", "listening", 9, ["month"]) is None  # paragraph is about question 4
+    assert find_explanation([sec], 5, "1", "listening", 3, ["Hardie"])[1].startswith("3，题干词")
+
+
+def test_group_discussion_names_the_question():
+    sec = _section("1一4题为笔记填空题。其中第1题答案前面有迷惑性信息; 第2题答案后面有两个信息。")
+    assert find_explanation([sec], 5, "1", "listening", 2, ["15"]) is not None
+
+
+def test_quick_answer_lists_fill_missing_keys_and_check_agreement():
+    from ielts_tutor.importers.answer_keys import AnswerKey
+    from ielts_tutor.importers.explanations import fill_missing_keys
+
+    sec = _section("答案速查: 1.litter 2.dogs 3.insects\n4.butterflies 10. 35/ thirty five\n\n本节的题型为笔记填空题。")
+    keys = [AnswerKey(key_id=f"k{q}", book=5, test="1", module="both", skill="listening", question=q, answers=[a])
+            for q, a in ((1, "litter"), (2, "cats"), (4, "butterflies"))]
+    fills, rep = fill_missing_keys(keys, [sec])
+    assert sorted((k.question, k.answers) for k in fills) == [(3, ["insects"]), (10, ["35", "thirty five"])]
+    assert rep["compared"] == 3 and rep["agree"] == 2
+
+
+def test_ocr_passes_vote_per_question():
+    from ielts_tutor.importers.answer_keys import AnswerKey, _vote
+
+    def k(q, a):
+        return AnswerKey(key_id="x", book=14, test="1", module="both", skill="listening", question=q, answers=[a])
+
+    out = _vote([[k(4, "2850 (sterling)")], [k(4, "250 (sterling)"), k(5, "phone")], [k(4, "250 (sterling)")]])
+    assert [(x.question, x.answers) for x in out] == [(4, ["250 (sterling)"]), (5, ["phone"])]

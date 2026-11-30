@@ -63,13 +63,18 @@ def page_segments(words: list[tuple], col_gap: float = 40.0) -> list[Segment]:
     rows: list[list[tuple]] = []
     for w in ws:
         yc, h = (w[1] + w[3]) / 2, w[3] - w[1]
-        if rows:
-            r = rows[-1]
+        placed = False
+        for r in reversed(rows[-3:]):
             ryc = sum((x[1] + x[3]) / 2 for x in r) / len(r)
-            if abs(yc - ryc) < max(2.5, 0.45 * h):
+            near = any(min(abs(w[0] - x[2]), abs(x[0] - w[2])) < col_gap for x in r)
+            # a word next to the row may sit a little lower ("39 goals"); a word in another column
+            # must line up closely, so a heading there ("Reading Passage 3") is not joined to a key row
+            if abs(yc - ryc) < (max(2.5, 0.45 * h) if near else max(2.5, 0.3 * h)):
                 r.append(w)
-                continue
-        rows.append([w])
+                placed = True
+                break
+        if not placed:
+            rows.append([w])
     segs: list[Segment] = []
     for r in rows:
         r.sort(key=lambda w: w[0])
@@ -254,6 +259,7 @@ def _clean(ans: str) -> list[str]:
     ans = re.sub(r"\s+", " ", ans).strip(" .,;")
     ans = re.sub(r"^[^\w(]+", "", ans)  # OCR debris before the answer: "~~ market", "= low"
     ans = re.sub(r"^_\w{0,2}(?=[a-z]{3})", "", ans)  # "_soprivate"
+    ans = re.sub(r"^_+\s+", "", ans)  # "_ blond(e)"
     if re.search(r"IN\s*(EITHER|ANY)\s*ORDER|BOTH REQUIRED", ans, re.I):
         return []  # a heading merged into the row; better no key than a wrong one
     ans = re.sub(r"^0\s+(?=[a-z])", "", ans)  # "I 0 climb the tower" -> question 10
@@ -343,6 +349,27 @@ def ocr_words(page, dpi: int = 300, psm: int = 6) -> list[tuple]:
     return out
 
 
+# Each pass misreads different rows of tightly set key pages ("250" as "2850", two rows read as
+# one); every question takes the answer most passes agree on (ties: the earlier pass).
+OCR_PASSES = ((300, 6), (400, 6), (300, 3), (400, 4))
+
+
+def _vote(readings: list[list[AnswerKey]]) -> list[AnswerKey]:
+    votes: dict[tuple, list[AnswerKey]] = defaultdict(list)
+    for keys in readings:
+        for k in keys:
+            votes[(k.test, k.skill, k.question)].append(k)
+    out = []
+    for slot in sorted(votes, key=lambda s: (s[0], s[1], s[2])):
+        cands = votes[slot]
+        count = defaultdict(int)
+        for k in cands:
+            count[tuple(a.lower() for a in k.answers)] += 1
+        best = max(count.values())
+        out.append(next(k for k in cands if count[tuple(a.lower() for a in k.answers)] == best))
+    return out
+
+
 def extract_keys(pdf: Path, pages: list[int], book: int, base: int = 1, ocr: bool | None = None) -> list[AnswerKey]:
     """Read the answer-key pages (1-based numbers, as in `ParsedBook.key_text`) of one book.
 
@@ -366,7 +393,8 @@ def extract_keys(pdf: Path, pages: list[int], book: int, base: int = 1, ocr: boo
     if tesseract_available("eng"):
         log.warning("%s: answer keys incomplete and tesseract is unavailable; keeping the text layer only", pdf.name)
         return keys
-    ocr_keys = assemble(book, parse_key_pages([(p, ocr_words(doc[p - 1])) for p in pages], base))
+    ocr_keys = _vote([assemble(book, parse_key_pages([(p, ocr_words(doc[p - 1], dpi, psm)) for p in pages], base))
+                      for dpi, psm in OCR_PASSES])
     # Per test and skill, start from the reading that found more questions and fill its gaps
     # from the other one.
     merged: dict[tuple[str, str], dict[int, AnswerKey]] = defaultdict(dict)

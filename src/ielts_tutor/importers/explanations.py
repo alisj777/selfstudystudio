@@ -238,17 +238,33 @@ def find_explanation(
     best: tuple[float, ExplanationSection, str] | None = None
     q = str(question)
     for s in cands:
+        after_quick = False  # paragraphs after the "答案速查" list are the per-question explanations
         for para in _paragraphs(s.text):
-            if "答案速查" in para or len(re.findall(r"(?<!\d)\d{1,2}\s*[.、]\s*\w+", para[:200])) >= 4:
-                continue  # the answer list at the top of a section explains nothing
+            if ("答案速查" in para or len(re.findall(r"(?<!\d)\d{1,2}\s*[.、]\s*\w+", para[:200])) >= 4
+                    or len(re.findall(r"(?<!\d)\d{1,2}\s*[.、]\s*[A-Za-z]", para[:80])) >= 2):
+                after_quick = after_quick or "答案速查" in para
+                continue  # an answer list ("8. police 9.training") explains nothing
             low = para.lower()
             score = 0.0
-            if re.match(rf"^\W{{0,3}}{q}\s*[.、)）]|^\(\s*{q}\s*\)", para):
+            # "3. ...", "3、", "3，题干词", "(3)", "3本题..." (no punctuation before Chinese text)
+            m = re.match(rf"^\W{{0,3}}{q}\s*[.、)），,]|^\(\s*{q}\s*\)|^\W{{0,3}}{q}(?=[一-鿿])", para)
+            # "2. It's a less common spelling..." numbers a sentence of the recording script (notes
+            # under 文本解析); question analysis goes on in Chinese ("17. 本题可以用题干词...")
+            if m and not re.match(r"\s*[A-Z][A-Za-z’'\-]*[\s,]+[A-Za-z’']+", para[m.end():]):
                 score += 3
+            # "第2题…", "第2?题" (OCR), "。22题要注意…" (not "1~10题", a range)
+            named = {int(n) for n in re.findall(r"(?:第\s*|(?:^|(?<=[。；;，,\s])))(\d{1,2})\s*[?？]?\s*题(?!目)", para)}
+            if question in named:  # "第2题答案后面…" in a group discussion
+                score += 3
+            elif named:
+                score -= 2  # about other questions ("第4题…a month"), even if this answer appears
+            elif any(int(a) <= question <= int(b) for a, b in
+                     re.findall(r"(?<!\d)(\d{1,2})\s*[-一~～–—至到]\s*(\d{1,2})\s*题", para)):
+                score += 1  # "1一4题为笔记填空题": about the group, not this question
             for a in answers:
                 a = re.sub(r"\(.*?\)", "", a).strip().lower()
                 if len(a) > 2 and a in low:
-                    score += 2
+                    score += 3 if after_quick and re.search(r"[一-鿿]", para) else 2
                 elif len(a) <= 2 and re.search(rf"答案[为是应]*\s*{re.escape(a)}\b|{re.escape(a)}\s*选项", para, re.I):
                     score += 2
             if "答案" in para:
@@ -261,3 +277,56 @@ def find_explanation(
         return None
     _, sec, para = best
     return sec, para if len(para) <= max_chars else para[:max_chars] + "…"
+
+
+# ---------------------------------------------------------------- answer lists ("答案速查")
+
+_QUICK_ITEM = re.compile(r"(?<![\d.])(\d{1,2})\s*[.、]\s*(.+?)(?=\s+\d{1,2}\s*[.、]|\s*$)", re.S)
+
+
+def quick_answers(sections: list[ExplanationSection]) -> dict[tuple[int, str, str, int], str]:
+    """{(book, test, skill, question): answer} from the "答案速查: 1.litter 2.dogs ..." lists that
+    the newer explanation books print per section. OCR noise is kept out: an answer must be
+    short, Latin-script and in the question range of the section's part."""
+    out: dict[tuple[int, str, str, int], str] = {}
+    for s in sections:
+        if s.skill not in ("listening", "reading"):
+            continue
+        for m in re.finditer(r"答案速查\s*[:：]?(.*?)(?:\n\s*\n|$)", s.text, re.S):
+            body = " ".join(m.group(1).split())
+            for qm in _QUICK_ITEM.finditer(body):
+                q, ans = int(qm.group(1)), qm.group(2).strip(" ,;，；")
+                if not 1 <= q <= 40 or not ans or len(ans) > 40 or re.search(r"[一-鿿]", ans):
+                    continue
+                if s.skill == "listening" and s.part and (q - 1) // 10 + 1 != s.part:
+                    continue
+                out.setdefault((s.book, s.test, s.skill, q), ans)
+    return out
+
+
+def fill_missing_keys(keys: list, sections: list[ExplanationSection]) -> tuple[list, dict]:
+    """Answer keys for questions the question book's key pages did not yield, taken from the
+    explanation books' answer lists. Also reports how often the two sources agree where both
+    exist, as a check on either."""
+    from .answer_keys import AnswerKey
+
+    quick = quick_answers(sections)
+    have = {(k.book, k.test, k.skill, k.question): k for k in keys}
+    sets = {(k.book, k.test, k.skill): k.module for k in keys}
+
+    def norm(x: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", re.sub(r"\(.*?\)", "", x.lower()))
+
+    agree = compared = 0
+    fills = []
+    for (book, test, skill, q), ans in sorted(quick.items()):
+        k = have.get((book, test, skill, q))
+        if k:
+            compared += 1
+            alts = {norm(a) for a in k.answers} | {norm(p) for a in k.answers for p in a.split("/")}
+            agree += norm(ans) in alts or any(norm(p) in alts for p in re.split(r"/|\bor\b", ans))
+        elif (book, test, skill) in sets:
+            fills.append(AnswerKey(key_id=f"cam{book}-t{test.lower()}-{skill}-q{q}", book=book, test=test,
+                                   module=sets[(book, test, skill)], skill=skill, question=q,
+                                   answers=[a.strip() for a in re.split(r"\s*/\s*", ans) if a.strip()]))
+    return fills, {"quick_answers": len(quick), "compared": compared, "agree": agree, "filled": len(fills)}

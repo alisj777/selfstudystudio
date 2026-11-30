@@ -283,6 +283,17 @@ def import_explanations_cmd(
                    f"{sum(1 for r in records if r.book == b)} sections")
     typer.echo(f"explanation sections: {n}")
 
+    # gaps in the answer keys, filled from the explanation books' answer lists (never overrides)
+    from .importers.explanations import fill_missing_keys
+    from .rag.build import load_jsonl
+    from .importers.answer_keys import AnswerKey
+
+    extracted = load_jsonl(s.exam_dir / "answers" / "private" / "cambridge.jsonl", AnswerKey)
+    fills, rep = fill_missing_keys(extracted, records)
+    write_jsonl(s.exam_dir / "answers" / "private" / "explain_fill.jsonl", fills)
+    typer.echo(f"answer lists in the explanations: {rep['quick_answers']} answers; agree with the extracted keys "
+               f"{rep['agree']}/{rep['compared']}; filled {rep['filled']} missing keys -> answers/private/explain_fill.jsonl")
+
 
 @app.command()
 def check(

@@ -8,8 +8,9 @@ git-ignored folders and kept for local, internal use:
   data/<exam>/answers/private/cambridge.jsonl   Listening and Reading answer keys (see answer_keys.py)
   data/<exam>/tests/private/cambridge.jsonl     where each Listening/Reading test is in the PDF, plus its audio
 
-Only PDFs with a text layer are parsed. Scanned books (no text layer) are reported so
-they can be OCR'd first. Every item carries `quality`, the share of recognisable English
+PDFs with a text layer are parsed directly. Scanned books (no text layer) are OCR'd with
+tesseract (English, --psm 4, which keeps headings such as "SECTION 2 Questions 11-20" on one
+line); the OCR text is cached per page under <cache>/ocr/, so a rerun costs nothing. Every item carries `quality`, the share of recognisable English
 words; low-quality items are kept on disk but left out of the indexes.
 """
 
@@ -621,7 +622,8 @@ def find_books(root: Path) -> dict[int, Path]:
 
 
 def import_books(
-    root: Path, cache_dir: Path | None = None, books: list[int] | None = None, keys: bool = True
+    root: Path, cache_dir: Path | None = None, books: list[int] | None = None, keys: bool = True,
+    ocr: bool = True, progress=None,
 ) -> list[BookResult]:
     vocab = Vocab.load()
     audio = audio_manifest(root)
@@ -631,8 +633,15 @@ def import_books(
             continue
         pages = pdf_pages(path, cache_dir)
         if not has_text_layer(pages):
-            results.append(BookResult(n, path, skipped="scanned PDF without a text layer (needs OCR)"))
-            continue
+            from .ocr import ocr_pdf, tesseract_available
+
+            if not ocr or tesseract_available("eng"):
+                results.append(BookResult(n, path, skipped="scanned PDF without a text layer (needs OCR: "
+                                                           + (tesseract_available("eng") or "--ocr") + ")"))
+                continue
+            ocr_cache = (cache_dir or path.parent) / "ocr" / f"{path.stem}.json"
+            done = ocr_pdf(path, ocr_cache, lang="eng", psm=4, progress=progress and (lambda d, t: progress(n, d, t)))
+            pages = [done.get(i, "") for i in range(len(pages))]
         parsed = parse_book(pages, n)
         res = convert(parsed, vocab, audio, path)
         res.tests = practice_tests(parsed, pages, path, audio)
